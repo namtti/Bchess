@@ -1,0 +1,11 @@
+# Bchess (Blindchess)
+## Build
+A) GitHub: upload this folder to a repository (include `.github`), open Actions > Build APK, download Bchess-apk.
+B) Android Studio: download stockfish-android-armv8.tar from the Stockfish releases, copy the binary to
+`app/src/main/jniLibs/arm64-v8a/libstockfish.so`, then Run. Needs an arm64 phone.
+
+## Use
+Say "knight f3", "e4", "bishop takes c4", "castle short", "e8 queen", "repeat", "position".
+Tactics: `FEN | solution`, e.g. `<FEN> | Qxh7+ Kf8 Qh8#` (your moves and replies in turn).
+Leave the solution empty to let Stockfish judge a single move.
+Stockfish is GPLv3: if you share the app, you must follow that license.
