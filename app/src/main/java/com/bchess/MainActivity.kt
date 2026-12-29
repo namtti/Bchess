@@ -2,9 +2,12 @@ package com.bchess
 
 import android.app.AlertDialog
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.Manifest
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.view.ViewGroup
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
@@ -19,6 +22,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import com.github.bhlangonijr.chesslib.*
 import com.github.bhlangonijr.chesslib.move.Move
 import com.github.bhlangonijr.chesslib.move.MoveList
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -42,10 +46,7 @@ class MainActivity : ComponentActivity() {
     private val h = Handler(Looper.getMainLooper())
     private val loop = Runnable {
         if (!micOn) return@Runnable
-        if (tts.isSpeaking || busy) schedule() else rec?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, LANGS[lang].locale)
-            .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5))
+        if (tts.isSpeaking || busy) schedule() else rec?.startListening(listenIntent())
     }
     private var busy = false
     private var human = Side.WHITE
@@ -54,6 +55,10 @@ class MainActivity : ComponentActivity() {
     private var solution = listOf<String>()
     private var step = 0
     private var last = ""
+    private var heardText = ""
+    private var current = ""
+    private var pending: Move? = null
+    @Volatile private var stopImport = false
     private val prefs by lazy { getSharedPreferences("bchess", MODE_PRIVATE) }
     private val samples = "6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1 | Re8#\n" +
         "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4 | Qxf7#"
@@ -61,7 +66,7 @@ class MainActivity : ComponentActivity() {
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) toggleMic() }
     private val picker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) runCatching { contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() } }
-            .onSuccess { addTactics(it) }.onFailure { toast("Cannot read file") }
+            .onSuccess { importFile(it) }.onFailure { toast("Cannot read file") }
     }
 
     override fun onCreate(s: Bundle?) {
@@ -85,11 +90,21 @@ class MainActivity : ComponentActivity() {
         root.addView(view); root.addView(info)
         micButton = row(0xFFFFD59E, "🎤 Start speaking" to { toggleMic() }).getChildAt(0) as Button
         row(0xFFCFE3F5, "Repeat" to { say(last) }, "Position" to { sayPosition() }, "Undo" to { undo() })
-        row(0xFFE6DAF2, "Tactics" to { editTactics() }, "Upload" to { picker.launch("*/*") }, "Skip" to { if (training && !busy) { tts.stop(); index++; loadTactic() } })
+        row(0xFFE6DAF2, "Tactics" to { if (!busy) showTactics() }, "Upload" to { if (!busy) picker.launch("*/*") }, "Skip" to { if (training && !busy) { tts.stop(); index++; loadTactic() } })
         row(0xFFE4E0D8, "Level" to { level() }, "Language" to { language() }, "Pause" to { pauses() })
         setContentView(ScrollView(this).apply { addView(root) })
-        try { engine = Engine(this) } catch (e: Exception) { info.text = "Stockfish not found: ${e.message}" }
+        try { engine = Engine(File(applicationInfo.nativeLibraryDir, "libstockfish.so").path) } catch (e: Exception) { info.text = "Stockfish not found: ${e.message}" }
         render()
+    }
+
+    private fun listenIntent(): Intent {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, LANGS[lang].locale)
+            .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 10)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+        if (Build.VERSION.SDK_INT >= 33) i.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, expectedPhrases(board, lang))
+        return i
     }
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
@@ -164,7 +179,7 @@ class MainActivity : ComponentActivity() {
             view.selected = if (pc != Piece.NONE && pc.pieceSide == board.sideToMove) sq else null
             return
         }
-        view.selected = null
+        view.selected = null; pending = null
         if (moves.size == 1) move(moves[0])
         else AlertDialog.Builder(this).setTitle("Promote to")
             .setItems(moves.map { NAMES[letter(it.promotion)]!! }.toTypedArray()) { _, i -> move(moves[i]) }.show()
@@ -177,32 +192,17 @@ class MainActivity : ComponentActivity() {
         if (!over()) engineMove()
     }
 
-    private fun addTactics(text: String) {
-        val found = mutableListOf<String>()
-        val tag = Regex("""\[FEN "([^"]+)"]""")
-        if ("[" in text) {
-            for (game in text.split(Regex("(?m)^(?=\\[Event )"))) {
-                val fen = tag.find(game)?.groupValues?.get(1) ?: continue
-                var moves = game.replace(Regex("(?m)^\\[.*$"), " ").replace(Regex("\\{[^}]*\\}|;.*|\\$\\d+"), " ")
-                while ('(' in moves) { val n = moves.replace(Regex("\\([^()]*\\)"), " "); if (n == moves) break; moves = n }
-                moves = moves.replace(Regex("\\d+\\.+|1-0|0-1|1/2-1/2|\\*"), " ").trim().replace(Regex("\\s+"), " ")
-                found.add("$fen | $moves")
-            }
-        } else found += text.lines().map { it.trim() }.filter { it.count { c -> c == '/' } >= 7 }
-        if (found.isNotEmpty()) { prefs.edit().putString("t", (tactics() + found).joinToString("\n")).apply() }
-        toast("${found.size} tactics added")
-    }
-
     private fun render() {
         view.board = board; view.flipped = human == Side.BLACK && !training
         view.pieces = pieces; view.last = history.lastOrNull()
         val moves = MoveList(startFen).also { l -> history.forEach { l.add(it) } }.toSanArray()
         val head = if (training) "Tactic ${index + 1}" else "Play, level $skill"
-        info.text = if (notation) "$head\n${moves.joinToString(" ")}\n$last" else head
+        val ears = if (heardText.isEmpty()) "" else "\nHeard: $heardText"
+        info.text = if (notation) "$head\n${moves.joinToString(" ")}\n$last$ears" else head + ears
         view.invalidate()
     }
 
-    private fun reset(fen: String) { last = ""; view.selected = null; board = Board().apply { loadFromFen(fen) }; startFen = fen; history.clear() }
+    private fun reset(fen: String) { last = ""; heardText = ""; pending = null; view.selected = null; board = Board().apply { loadFromFen(fen) }; startFen = fen; history.clear() }
 
     private fun newGame() {
         AlertDialog.Builder(this).setTitle("Your color").setItems(arrayOf("White", "Black")) { _, i ->
@@ -240,8 +240,19 @@ class MainActivity : ComponentActivity() {
         if (listOf("repeat", "wiederhol", "nhắc lại").any { it in text }) return say(last, true)
         if (listOf("position", "stellung", "thế cờ").any { it in text }) return sayPosition()
         if (!training && board.sideToMove != human) return
-        val m = options.firstNotNullOfOrNull { parseMove(board, it, lang) } ?: return say(LANGS[lang].unclear)
-        move(m)
+        heardText = text; render()
+        val waiting = pending
+        pending = null
+        if (waiting != null) {
+            val said = text.split(" ")
+            if (said.any { it in listOf("yes", "yeah", "yep", "correct", "ja", "richtig", "đúng", "phải", "vâng") }) return move(waiting)
+            if (said.any { it in listOf("no", "nope", "nein", "không", "sai") }) return say(LANGS[lang].unclear, true)
+        }
+        options.firstNotNullOfOrNull { parseMove(board, it, lang) }?.let { return move(it) }
+        val guess = guessMove(board, options, lang) ?: return say(LANGS[lang].unclear)
+        pending = guess
+        val ask = if (lang == 1) "Meinst du" else if (lang == 2) "Có phải là" else "Did you mean"
+        say("$ask ${speakable(sanOf(board, guess), lang)}?", true)
     }
 
     private fun undo() {
@@ -252,35 +263,129 @@ class MainActivity : ComponentActivity() {
 
     private fun tactics() = prefs.getString("t", samples)!!.lines().filter { it.isNotBlank() }
 
+    private fun solved() = prefs.getStringSet("solved", emptySet())!!
+
     private fun loadTactic() {
         val all = tactics()
         if (all.isEmpty()) return say("No tactics. Please add one")
         index %= all.size
-        val parts = all[index].split("|")
+        current = all[index]
+        val parts = current.split("|")
         try { reset(parts[0].trim()) } catch (e: Exception) { index++; return say("Invalid tactic, press skip") }
         solution = parts.getOrNull(1)?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: emptyList()
         step = 0
         sayPosition()
     }
 
-    private fun matches(m: Move, expected: String): Boolean {
-        val san = MoveList(board.fen).also { it.add(m) }.toSanArray()[0]
-        fun clean(x: String) = x.replace(Regex("[+#!?=x]"), "")
-        return uci(m) == expected.lowercase() || clean(san) == clean(expected)
+    private fun matches(m: Move, expected: String) =
+        uci(m) == expected.lowercase() || cleanSan(sanOf(board, m)) == cleanSan(expected)
+
+    private fun finished() {
+        prefs.edit().putStringSet("solved", solved() + current).apply()
+        index++; loadTactic()
+    }
+
+    private fun correct(m: Move) {
+        val mine = play(m); step++
+        say("${LANGS[lang].you} ${speakable(mine, lang)}", true)
+        if (step >= solution.size || board.isMated || board.isDraw) { say(LANGS[lang].right); return finished() }
+        val reply = board.legalMoves().find { matches(it, solution[step]) }
+            ?: return say("Correct, but the stored line has an illegal reply")
+        step++
+        val san = play(reply); say("${LANGS[lang].right}. ${speakable(san, lang)}")
+        if (step >= solution.size) finished()
     }
 
     private fun answer(m: Move) {
-        fun correct() {
-            val mine = play(m); step++; say("${LANGS[lang].you} ${speakable(mine, lang)}", true)
-            if (step >= solution.size) { say(LANGS[lang].right); index++; loadTactic(); return }
-            val reply = board.legalMoves().find { matches(it, solution[step]) }
-                ?: return say("Correct, but the stored line has an illegal reply")
-            step++
-            val san = play(reply); say("${LANGS[lang].right}. ${speakable(san, lang)}")
-            if (step >= solution.size) { index++; loadTactic() }
+        if (step < solution.size && matches(m, solution[step])) return correct(m)
+        val e = engine
+        if (e == null) return say(LANGS[lang].wrong, true)
+        // A move that is not in the stored line is still accepted if Stockfish rates it as good as the best one.
+        val fen = board.fen
+        busy = true
+        io.execute {
+            val result = runCatching {
+                val top = e.analyze(fen, 1500).first()
+                val mine = e.analyze(fen, 1500, 1, uci(m)).first()
+                val good = if (top.score > 90000) mine.score > 90000 else mine.score >= top.score - 50
+                Pair(good, mine.pv)
+            }.getOrNull()
+            runOnUiThread {
+                busy = false
+                when {
+                    result == null -> say("Engine error")
+                    !result.first -> say(LANGS[lang].wrong, true)
+                    else -> {
+                        val left = (solution.size - step).coerceIn(1, result.second.size)
+                        solution = solution.take(step) + result.second.take(if (left % 2 == 0) left - 1 else left)
+                        correct(m)
+                    }
+                }
+            }
         }
-        if (solution.isEmpty()) think { best -> if (best == m) correct() else say(LANGS[lang].wrong, true) }
-        else if (matches(m, solution[step])) correct() else say(LANGS[lang].wrong, true)
+    }
+
+    private fun showTactics() {
+        val all = tactics()
+        val done = solved()
+        val names = all.mapIndexed { i, line ->
+            val parts = line.split("|")
+            val side = if (parts[0].trim().split(" ").getOrNull(1) == "b") "Black" else "White"
+            val label = parts.getOrNull(2)?.trim() ?: ""
+            "${if (line in done) "✓ " else ""}${i + 1}. $side to move" + if (label.isEmpty()) "" else "\n$label"
+        }
+        val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, names) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                super.getView(position, convertView, parent).apply {
+                    setBackgroundColor(if (all[position] in done) 0xFFA5D6A7.toInt() else Color.TRANSPARENT)
+                }
+        }
+        AlertDialog.Builder(this).setTitle("Tactics: ${all.count { it in done }} of ${all.size} solved")
+            .setAdapter(adapter) { _, i -> tts.stop(); training = true; index = i; loadTactic() }
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Edit") { _, _ -> editTactics() }
+            .setNegativeButton("Reset green") { _, _ -> prefs.edit().remove("solved").apply() }
+            .show()
+    }
+
+    private fun save(lines: List<String>) = prefs.edit().putString("t", lines.joinToString("\n")).apply()
+
+    /** PGN with [FEN] puzzles is taken as it is; complete games are searched for tactics by Stockfish. */
+    private fun importFile(text: String) {
+        val pgn = text.replace("\uFEFF", "").replace("\r", "")
+        if (!Regex("(?m)^\\[|^\\s*1\\.").containsMatchIn(pgn)) {
+            return finishImport(pgn.lines().map { it.trim() }.filter { it.count { c -> c == '/' } >= 7 })
+        }
+        val games = pgn.split(Regex("(?m)^(?=\\[Event )")).filter { it.isNotBlank() }
+        busy = true; stopImport = false
+        val dialog = AlertDialog.Builder(this).setTitle("Searching for tactics").setMessage("Starting…")
+            .setCancelable(false).setNegativeButton("Stop") { _, _ -> stopImport = true }.show()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        io.execute {
+            val found = mutableListOf<String>()
+            var failed = 0
+            for ((g, game) in games.withIndex()) {
+                if (stopImport) break
+                runCatching {
+                    scanGame(engine, game, found, { stopImport }) { move ->
+                        runOnUiThread { dialog.setMessage("Game ${g + 1} of ${games.size}, move $move\nFound: ${found.size}") }
+                    }
+                }.onFailure { failed++ }
+            }
+            runOnUiThread {
+                busy = false; dialog.dismiss(); finishImport(found)
+                if (failed > 0) toast("$failed games could not be read")
+            }
+        }
+    }
+
+    private fun finishImport(found: List<String>) {
+        val old = tactics()
+        val positions = old.map { it.substringBefore("|").trim() }.toMutableSet()
+        val added = found.filter { positions.add(it.substringBefore("|").trim()) }
+        if (added.isNotEmpty()) save(old + added)
+        toast("${added.size} tactics added")
+        if (added.isNotEmpty()) showTactics()
     }
 
     private fun level() {

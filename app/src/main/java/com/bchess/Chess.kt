@@ -6,22 +6,25 @@ import android.view.MotionEvent
 import android.view.View
 import com.github.bhlangonijr.chesslib.*
 import com.github.bhlangonijr.chesslib.move.Move
-import java.io.File
+import com.github.bhlangonijr.chesslib.move.MoveList
 import kotlin.math.abs
 
 val NAMES = mapOf('K' to "King", 'Q' to "Queen", 'R' to "Rook", 'B' to "Bishop", 'N' to "Knight")
 fun letter(p: Piece) = p.fenSymbol.uppercase()[0]
 fun uci(m: Move) = m.toString().lowercase()
 
-/** Turns speech into a legal move. null = not understood or ambiguous. */
-fun parseMove(b: Board, heard: String, lang: Int): Move? {
-    val words = if (lang == 1) DE else if (lang == 2) VI else mapOf("knight" to "N", "night" to "N", "bishop" to "B", "rook" to "R", "queen" to "Q", "king" to "K",
-        "alpha" to "a", "bravo" to "b", "be" to "b", "bee" to "b", "charlie" to "c", "see" to "c", "sea" to "c",
-        "delta" to "d", "dee" to "d", "echo" to "e", "foxtrot" to "f", "golf" to "g", "gee" to "g", "hotel" to "h", "age" to "h",
-        "one" to "1", "won" to "1", "two" to "2", "three" to "3", "four" to "4", "for" to "4", "five" to "5",
-        "six" to "6", "seven" to "7", "eight" to "8", "ate" to "8",
-        "takes" to "", "take" to "", "captures" to "", "x" to "", "check" to "", "checkmate" to "", "mate" to "",
-        "on" to "", "promote" to "", "promotes" to "", "equals" to "")
+fun sanOf(b: Board, m: Move): String = MoveList(b.fen).also { it.add(m) }.toSanArray()[0]
+fun cleanSan(x: String) = x.replace("0-0-0", "O-O-O").replace("0-0", "O-O").replace(Regex("[+#!?=x]"), "")
+
+private val EN: Map<String, String> = table(
+    "knight:N knights:N night:N nite:N nights:N bishop:B bishops:B rook:R rock:R ruk:R brook:R look:R queen:Q clean:Q king:K " +
+    "alpha:a alfa:a hey:a bravo:b be:b bee:b charlie:c see:c sea:c si:c delta:d dee:d the:d echo:e foxtrot:f eff:f golf:g gee:g jee:g hotel:h age:h " +
+    "one:1 won:1 two:2 three:3 tree:3 free:3 four:4 for:4 fore:4 five:5 six:6 sex:6 sicks:6 seven:7 eight:8 ate:8 " +
+    "before:b4 nine:N takes: take: captures: capture: x: check: checkmate: mate: on: promote: promotes: equals: pawn:")
+
+private fun words(lang: Int) = if (lang == 1) DE else if (lang == 2) VI else EN
+
+private fun moveKeys(b: Board): Map<String, Set<Move>> {
     val keys = mutableMapOf<String, MutableSet<Move>>()
     fun add(k: String, m: Move) = keys.getOrPut(k) { mutableSetOf() }.add(m)
     for (m in b.legalMoves()) {
@@ -33,19 +36,75 @@ fun parseMove(b: Board, heard: String, lang: Int): Move? {
         val starts = if (p == 'P') listOf("", f.take(1), f) else listOf(pre, pre + f[0], pre + f[1], pre + f, f)
         for (s in starts) { add(s + t + pr, m); if (pr == "Q") add(s + t, m) }
     }
+    return keys
+}
+
+private fun normalize(heard: String, lang: Int, toWord: String): String {
     var s = heard.replace('0', 'o').replace("-", "").replace(Regex("[+#=!?.,]"), "")
     val low = s.lowercase()
     if (listOf("castl", "rochade", "nhập thành").any { it in low })
         s = if (listOf("queen", "long", "lang", "groß", "xa").any { it in low }) "ooo" else "oo"
+    val w = words(lang)
+    return s.split(" ").joinToString("") { x ->
+        val l = x.lowercase()
+        if (l == "to" || l == "too") toWord else w[l] ?: x
+    }
+}
+
+/** Turns speech into a legal move. null = not understood or ambiguous. */
+fun parseMove(b: Board, heard: String, lang: Int): Move? {
+    val keys = moveKeys(b)
     for (toWord in listOf("", "2")) {
-        val k = s.split(" ").joinToString("") { w ->
-            val l = w.lowercase()
-            if (l == "to" || l == "too") toWord else words[l] ?: w
-        }
+        val k = normalize(heard, lang, toWord)
         val hit = keys[k] ?: keys.filterKeys { it.equals(k, true) }.values.flatten().toSet()
         if (hit.size == 1) return hit.first()
     }
     return null
+}
+
+/** Edit distance where letters that sound alike (b c d e g) are cheap to confuse. */
+private fun distance(a: String, b: String): Double {
+    var prev = DoubleArray(b.length + 1) { it.toDouble() }
+    for (i in 1..a.length) {
+        val cur = DoubleArray(b.length + 1); cur[0] = i.toDouble()
+        for (j in 1..b.length) {
+            val x = a[i - 1]; val y = b[j - 1]
+            val cost = if (x == y) 0.0 else if (x in "bcdeg" && y in "bcdeg") 0.5 else 1.0
+            cur[j] = minOf(prev[j - 1] + cost, prev[j] + 1, cur[j - 1] + 1)
+        }
+        prev = cur
+    }
+    return prev[b.length]
+}
+
+/** Closest legal move when nothing matches exactly. The app must ask the player to confirm it. */
+fun guessMove(b: Board, options: List<String>, lang: Int): Move? {
+    val keys = moveKeys(b)
+    val score = mutableMapOf<Move, Double>()
+    options.forEachIndexed { n, heard ->
+        val h = normalize(heard, lang, "2").lowercase()
+        if (h.length in 2..7) for ((k, moves) in keys) {
+            val d = distance(h, k.lowercase()) + n * 0.05
+            for (m in moves) if (d < (score[m] ?: 99.0)) score[m] = d
+        }
+    }
+    val best = score.minByOrNull { it.value } ?: return null
+    return if (best.value <= 1.2) best.key else null
+}
+
+/** Phrases the speech recogniser should expect in this position. */
+fun expectedPhrases(b: Board, lang: Int): ArrayList<String> {
+    val out = LinkedHashSet<String>()
+    val nato = listOf("alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel")
+    for (m in b.legalMoves()) {
+        out.add(speakable(sanOf(b, m).trimEnd('+', '#'), lang))
+        if (lang == 0) {
+            val t = m.to.value().lowercase()
+            val p = letter(b.getPiece(m.from))
+            out.add((if (p == 'P') "" else NAMES[p] + " ") + nato[t[0] - 'a'] + " " + t[1])
+        }
+    }
+    return ArrayList(out.map { it.trim() })
 }
 
 fun table(v: String) = v.split(" ").associate { it.substringBefore(':') to it.substringAfter(':') }
@@ -93,19 +152,106 @@ fun position(b: Board, lang: Int): List<String> {
     return out
 }
 
-class Engine(ctx: Context) {
-    private val proc = ProcessBuilder(File(ctx.applicationInfo.nativeLibraryDir, "libstockfish.so").path).redirectErrorStream(true).start()
+class Line(val score: Int, val pv: List<String>)
+
+class Engine(path: String) {
+    private val proc = ProcessBuilder(path).redirectErrorStream(true).start()
     private val out = proc.outputStream.bufferedWriter()
     private val inp = proc.inputStream.bufferedReader()
     private fun send(s: String) { out.write(s + "\n"); out.flush() }
     fun best(fen: String, skill: Int): String {
+        send("setoption name MultiPV value 1")
         send("setoption name Skill Level value $skill"); send("position fen $fen"); send("go movetime 1000")
         while (true) {
             val line = inp.readLine() ?: error("Engine stopped")
             if (line.startsWith("bestmove")) return line.split(" ")[1]
         }
     }
+    /** Full strength search. Scores are from the side to move; mates are near 100000. */
+    fun analyze(fen: String, ms: Int, lines: Int = 1, only: String? = null): List<Line> {
+        send("setoption name Skill Level value 20"); send("setoption name MultiPV value $lines")
+        send("position fen $fen")
+        send("go movetime $ms" + if (only != null) " searchmoves $only" else "")
+        val found = sortedMapOf<Int, Line>()
+        while (true) {
+            val text = inp.readLine() ?: error("Engine stopped")
+            if (text.startsWith("bestmove")) return found.values.toList()
+            val t = text.split(" ")
+            val sc = t.indexOf("score"); val pv = t.indexOf("pv")
+            if (sc < 0 || pv < 0 || "lowerbound" in t || "upperbound" in t) continue
+            val n = t[sc + 2].toInt()
+            val score = if (t[sc + 1] == "mate") (if (n > 0) 100000 - n else -100000 - n) else n
+            val mp = t.indexOf("multipv")
+            found[if (mp < 0) 1 else t[mp + 1].toInt()] = Line(score, t.drop(pv + 1))
+        }
+    }
     fun close() = proc.destroy()
+}
+
+fun scanGame(e: Engine?, game: String, found: MutableList<String>, stop: () -> Boolean, progress: (Int) -> Unit) {
+    fun tag(name: String) = Regex("\\[$name \"([^\"]*)\"]").find(game)?.groupValues?.get(1)
+    val startPos = tag("FEN")
+    var body = game.replace(Regex("\\{[^}]*\\}"), " ").replace(Regex("(?m)^\\[.*$"), " ").replace(Regex(";.*|\\$\\d+"), " ")
+    while ('(' in body) { val n = body.replace(Regex("\\([^()]*\\)"), " "); if (n == body) break; body = n }
+    val tokens = body.replace(Regex("1-0|0-1|1/2-1/2|\\*|\\d+\\.+"), " ").split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val names = listOfNotNull(tag("White"), tag("Black")).filter { it != "?" }.joinToString(" - ")
+
+    // A puzzle: starting position given and only a short solution.
+    if (startPos != null && tokens.size <= 15) {
+        found.add("$startPos | ${tokens.joinToString(" ")} | $names")
+        return
+    }
+    if (e == null) error("No engine")
+    val b = Board()
+    if (startPos != null) b.loadFromFen(startPos)
+    var skip = 0
+    var previous: Move? = null
+    var wasCapture = false
+    for ((ply, token) in tokens.withIndex()) {
+        if (stop()) return
+        progress(ply / 2 + 1)
+        if (skip > 0) skip--
+        else if (b.legalMoves().size > 1) {
+            val quick = e.analyze(b.fen, 300, 2)
+            if (isTactic(quick)) {
+                val deep = e.analyze(b.fen, 1500, 2)
+                val first = if (isTactic(deep)) b.legalMoves().find { uci(it) == deep[0].pv[0] } else null
+                val recapture = first != null && wasCapture && first.to == previous?.to
+                if (first != null && !recapture) {
+                    val num = b.fen.split(" ")[5]
+                    found.add("${b.fen} | ${solutionLine(b.fen, deep[0].pv)} | ${"$names, move $num".trim(',', ' ')}")
+                    skip = 3
+                }
+            }
+        }
+        val next = b.legalMoves().find { cleanSan(sanOf(b, it)) == cleanSan(token) } ?: break
+        wasCapture = b.getPiece(next.to) != Piece.NONE
+        previous = next
+        b.doMove(next)
+    }
+}
+
+/** Exactly one move wins: it is clearly winning and clearly better than the second choice. */
+private fun isTactic(lines: List<Line>) =
+    lines.size > 1 && lines[0].score >= 200 && lines[0].score - lines[1].score >= 200
+
+/** The first move, then further moves of the engine line only while they are captures or checks. */
+private fun solutionLine(fen: String, pv: List<String>): String {
+    val b = Board().apply { loadFromFen(fen) }
+    val out = mutableListOf<String>()
+    var reply = ""
+    for ((i, u) in pv.take(7).withIndex()) {
+        val m = b.legalMoves().find { uci(it) == u } ?: break
+        val san = sanOf(b, m)
+        if (i % 2 == 1) reply = san
+        else {
+            if (i > 0 && !('x' in san || '+' in san || '#' in san)) break
+            if (i > 0) out.add(reply)
+            out.add(san)
+        }
+        b.doMove(m)
+    }
+    return out.joinToString(" ")
 }
 
 class BoardView(ctx: Context) : View(ctx) {
