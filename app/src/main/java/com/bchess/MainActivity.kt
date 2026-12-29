@@ -4,6 +4,9 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
+import android.graphics.Rect
+import android.content.res.ColorStateList
 import android.Manifest
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -25,6 +28,12 @@ import com.github.bhlangonijr.chesslib.move.MoveList
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+
+private const val HOME = 0
+private const val PLAY = 1
+private const val TRAIN = 2
+private const val SOLVE = 3
+private const val ANALYSE = 4
 
 class MainActivity : ComponentActivity() {
     private lateinit var tts: TextToSpeech
@@ -60,8 +69,14 @@ class MainActivity : ComponentActivity() {
     private var pending: Move? = null
     @Volatile private var stopImport = false
     private val prefs by lazy { getSharedPreferences("bchess", MODE_PRIVATE) }
-    private val samples = "6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1 | Re8#\n" +
-        "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4 | Qxf7#"
+    private val store by lazy { TacticStore(prefs) }
+    private var screen = HOME
+    private var session = 0
+    private var analysis: Analysis? = null
+    private var title2: TextView? = null
+    private var strip: LinearLayout? = null
+    private var openGroup: String? = null
+    private var removedGroup = ""
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) toggleMic() }
     private val picker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -71,30 +86,235 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
-        lang = prefs.getInt("lang", 0); pause = prefs.getLong("pause", 1000L)
+        lang = prefs.getInt("lang", 0); pause = prefs.getLong("pause", 1000L); skill = prefs.getInt("skill", 5)
         tts = TextToSpeech(this) { tts.language = Locale.forLanguageTag(LANGS[lang].locale) }
-        view = BoardView(this); info = TextView(this).apply { textSize = 16f; setPadding(8, 16, 8, 16) }
-        view.onSquare = { tap(it) }
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 56, 16, 24); setBackgroundColor(0xFFF5F3EF.toInt()) }
-        fun row(color: Long, vararg b: Pair<String, () -> Unit>) = LinearLayout(this).also { line ->
-            for ((t, f) in b) line.addView(Button(this).apply {
-                text = t; isAllCaps = false; textSize = 14f; maxLines = 1
-                background = GradientDrawable().apply { setColor(color.toInt()); cornerRadius = 28f }
-                elevation = 8f; stateListAnimator = null
-                setOnClickListener { f() }
-            }, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(8, 8, 8, 12) })
-            root.addView(line)
+        window.statusBarColor = Palette.bg
+        try { engine = Engine(File(applicationInfo.nativeLibraryDir, "libstockfish.so").path) } catch (e: Exception) { toast("Stockfish not found: ${e.message}") }
+        showHome()
+    }
+
+    /** Leaving a game or a tactic: stop talking, listening and pending engine answers. */
+    private fun leave() {
+        session++; busy = false; pending = null
+        if (micOn) toggleMic()
+        tts.stop()
+    }
+
+    private fun showHome() {
+        leave(); screen = HOME
+        val root = column()
+        val menu = button("⋮", Palette.bg, 24f) {}
+        menu.setOnClickListener {
+            PopupMenu(this, menu).apply {
+                listOf("Level", "Language", "Pause").forEach { this.menu.add(it) }
+                setOnMenuItemClickListener {
+                    when (it.title.toString()) { "Level" -> level(); "Language" -> language(); else -> pauses() }
+                    true
+                }
+            }.show()
         }
-        row(0xFFCDE8C4, "Play" to { if (!busy) newGame() }, "Train" to { if (!busy) { tts.stop(); training = true; loadTactic() } },
-            "Show/Hide" to { visibility() })
+        root.addView(LinearLayout(this).apply { gravity = Gravity.END; addView(menu, LinearLayout.LayoutParams(dp(56), -2)) })
+        root.addView(ImageView(this).apply { setImageResource(R.drawable.ic_launcher_foreground); background = shape(0xFF5E81AC.toInt(), 36) },
+            LinearLayout.LayoutParams(dp(180), dp(180)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(16) })
+        root.addView(label("Bchess", 36f).apply { gravity = Gravity.CENTER })
+        root.addView(label("Blindfold chess", 15f, Palette.dim).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(32)) })
+        root.addView(row(button("▶  Play", Palette.green, 20f) { chooseGame() }))
+        root.addView(row(button("◎  Train", Palette.blue, 20f) { showTrain() }))
+        root.addView(row(button("🔍  Analysis", Palette.card, 16f) { analyse(Board().fen, emptyList(), false) }))
+        setContentView(page(root))
+    }
+
+    private fun chooseGame() {
+        val box = column().apply { setPadding(dp(24), dp(8), dp(24), 0) }
+        fun choices(names: List<String>, selected: Int) = RadioGroup(this).apply {
+            names.forEachIndexed { i, n -> addView(RadioButton(context).apply { text = n; id = 100 + i; isChecked = i == selected }) }
+        }
+        val levels = intArrayOf(0, 5, 10, 15, 20)
+        val color = choices(listOf("White", "Black"), 0)
+        val strength = choices(listOf("Beginner", "Easy", "Medium", "Hard", "Maximum"), levels.indexOf(skill).coerceAtLeast(0))
+        box.addView(label("Your colour", 14f, Palette.dim)); box.addView(color)
+        box.addView(label("Computer level", 14f, Palette.dim)); box.addView(strength)
+        AlertDialog.Builder(this).setTitle("New game").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Start") { _, _ ->
+                skill = levels[(strength.checkedRadioButtonId - 100).coerceIn(0, 4)]
+                prefs.edit().putInt("skill", skill).apply()
+                human = if (color.checkedRadioButtonId == 101) Side.BLACK else Side.WHITE
+                training = false; reset(Board().fen); showPlay()
+                if (human == Side.BLACK) engineMove()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun newBoard() {
+        view = BoardView(this); view.onSquare = { tap(it) }
+        info = label("")
+        micButton = button(micLabel(), Palette.green, 17f) { toggleMic() }
+    }
+
+    private fun micLabel() = if (micOn) "⏹  Listening… tap to stop" else "🎤  Speaking"
+
+    private fun showPlay() {
+        screen = PLAY; newBoard()
+        val root = column()
+        root.addView(header("Play", { showHome() }, button("🔍 Analyze", Palette.blue) { analyse(startFen, history.toList(), human == Side.BLACK) }))
         root.addView(view); root.addView(info)
-        micButton = row(0xFFFFD59E, "🎤 Start speaking" to { toggleMic() }).getChildAt(0) as Button
-        row(0xFFCFE3F5, "Repeat" to { say(last) }, "Position" to { sayPosition() }, "Undo" to { undo() })
-        row(0xFFE6DAF2, "Tactics" to { if (!busy) showTactics() }, "Upload" to { if (!busy) picker.launch("*/*") }, "Skip" to { if (training && !busy) { tts.stop(); index++; loadTactic() } })
-        row(0xFFE4E0D8, "Level" to { level() }, "Language" to { language() }, "Pause" to { pauses() })
-        setContentView(ScrollView(this).apply { addView(root) })
-        try { engine = Engine(File(applicationInfo.nativeLibraryDir, "libstockfish.so").path) } catch (e: Exception) { info.text = "Stockfish not found: ${e.message}" }
+        root.addView(row(micButton))
+        root.addView(row(button("↻ Repeat last") { repeatLast() }, button("≡ Repeat all") { repeatAll() }))
+        root.addView(row(button("■ Stop voice", Palette.red) { stopVoice() }, button("👁 Show/Hide") { visibility() }))
+        root.addView(row(button("♟ Position") { tts.stop(); sayPosition() }, button("↶ Undo") { undo() }))
+        setContentView(page(root))
         render()
+    }
+
+    private fun showSolve() {
+        screen = SOLVE; newBoard()
+        val root = column()
+        val name = label("", 18f, Palette.gold)
+        title2 = name
+        val chips = LinearLayout(this)
+        strip = chips
+        root.addView(header("Training", { showTrain() }, button("🔍 Analyze", Palette.blue) { analyse(startFen, history.toList(), false) }))
+        root.addView(name)
+        root.addView(HorizontalScrollView(this).apply { addView(chips) })
+        root.addView(view); root.addView(info)
+        root.addView(row(micButton))
+        root.addView(row(button("↻ Repeat position") { tts.stop(); sayPosition() }, button("■ Stop voice", Palette.red) { stopVoice() }))
+        root.addView(row(button("👁 Show/Hide") { visibility() }, button("⏭ Next") { nextTactic() }))
+        root.addView(row(button("📁 Group") { chooseGroup(current) { render() } }, button("🗑 Delete") { confirmDelete(current) { nextAfterDelete() } }))
+        setContentView(page(root))
+    }
+
+    private fun openTactic(fen: String) {
+        leave(); training = true; current = fen
+        showSolve(); loadTactic()
+    }
+
+    private fun showTrain() {
+        leave(); screen = TRAIN
+        val all = store.all()
+        val done = store.solved()
+        if (openGroup == null) openGroup = all.find { it.fen == current }?.group
+        val root = column()
+        root.addView(header("Training", { showHome() }, button("⬆ Upload", Palette.green) { if (!busy) picker.launch("*/*") }))
+        root.addView(label("${all.count { it.fen in done }} of ${all.size} solved", 14f, Palette.dim))
+        var target: View? = null
+        GROUPS.forEachIndexed { g, name ->
+            val list = all.filter { it.group == name }
+            val solvedCount = list.count { it.fen in done }
+            val percent = if (list.isEmpty()) 0 else solvedCount * 100 / list.size
+            val open = openGroup == name
+            val card = column().apply { setPadding(dp(4), dp(2), dp(4), dp(6)); background = shape(Palette.card) }
+            card.addView(button("${GROUP_ICONS[g]}  $name     $solvedCount/${list.size}  ·  $percent%   ${if (open) "▲" else "▼"}", Palette.card, 17f) {
+                openGroup = if (open) "" else name; showTrain()
+            })
+            card.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100; progress = percent; progressTintList = ColorStateList.valueOf(Palette.green)
+            }, LinearLayout.LayoutParams(-1, dp(8)))
+            if (open) list.forEachIndexed { i, t ->
+                val solved = t.fen in done
+                val text = "${if (solved) "✓ " else ""}${i + 1}. ${if (t.blackToMove) "Black" else "White"} to move" +
+                    if (t.label.isEmpty()) "" else "\n${t.label}"
+                val item = button(text, Palette.bg) { openTactic(t.fen) }
+                item.background = pressable(if (solved) Palette.solved else Palette.bg, 12, if (t.fen == current) Palette.gold else 0)
+                val more = button("⋮", Palette.bg, 20f) { tacticMenu(t.fen) }
+                val line = LinearLayout(this).apply {
+                    addView(item, LinearLayout.LayoutParams(0, -2, 1f))
+                    addView(more, LinearLayout.LayoutParams(dp(48), -1).apply { leftMargin = dp(4) })
+                }
+                card.addView(line, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+                if (t.fen == current) target = line
+            }
+            root.addView(card, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(4), dp(6), dp(4), dp(6)) })
+        }
+        root.addView(row(button("✎ Edit text") { editTactics() }, button("Reset progress") {
+            AlertDialog.Builder(this).setTitle("Reset all solved marks?")
+                .setPositiveButton("Reset") { _, _ -> store.resetSolved(); showTrain() }.setNegativeButton("Cancel", null).show()
+        }))
+        val scroll = page(root)
+        setContentView(scroll)
+        target?.let { v -> scroll.post { v.requestRectangleOnScreen(Rect(0, 0, v.width, v.height), true) } }
+    }
+
+    private fun tacticMenu(fen: String) {
+        AlertDialog.Builder(this).setItems(arrayOf("Move to group", "Delete")) { _, i ->
+            if (i == 0) chooseGroup(fen) { showTrain() } else confirmDelete(fen) { showTrain() }
+        }.show()
+    }
+
+    private fun chooseGroup(fen: String, after: () -> Unit) {
+        AlertDialog.Builder(this).setTitle("Move to group").setItems((GROUPS + "Automatic").toTypedArray()) { _, i ->
+            store.move(fen, GROUPS.getOrElse(i) { "" })
+            openGroup = store.all().find { it.fen == fen }?.group ?: openGroup
+            after()
+        }.show()
+    }
+
+    private fun confirmDelete(fen: String, after: () -> Unit) {
+        AlertDialog.Builder(this).setTitle("Delete this tactic?")
+            .setPositiveButton("Delete") { _, _ -> removedGroup = store.all().find { it.fen == fen }?.group ?: ""; store.delete(fen); after() }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun nextAfterDelete() {
+        val next = store.group(removedGroup).firstOrNull()
+        if (next == null) showTrain() else openTactic(next.fen)
+    }
+
+    private fun nextTactic() {
+        if (busy) return
+        val list = store.group(store.all().find { it.fen == current }?.group ?: return)
+        val i = list.indexOfFirst { it.fen == current }
+        openTactic(list[(i + 1) % list.size].fen)
+    }
+
+    private fun analyse(fen: String, played: List<Move>, flip: Boolean) {
+        val from = screen
+        if (micOn) toggleMic()
+        tts.stop(); screen = ANALYSE
+        analysis = Analysis(this, fen, played, flip) {
+            analysis = null
+            when (from) { PLAY -> showPlay(); SOLVE -> { showSolve(); render() }; else -> showHome() }
+        }.also { it.show() }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when (screen) {
+            ANALYSE -> analysis?.close()
+            SOLVE -> showTrain()
+            PLAY, TRAIN -> showHome()
+            else -> finish()
+        }
+    }
+
+    private fun stopVoice() { tts.stop(); schedule(800) }
+
+    private fun speakAll(chunks: List<String>, gap: Long) {
+        rec?.cancel(); tts.stop()
+        for (x in chunks) {
+            tts.speak(x, TextToSpeech.QUEUE_ADD, null, "p")
+            tts.playSilentUtterance(gap, TextToSpeech.QUEUE_ADD, "s")
+        }
+        schedule(800)
+    }
+
+    private fun sans() = MoveList(startFen).also { l -> history.forEach { l.add(it) } }.toSanArray().toList()
+
+    private fun spoken(i: Int, san: String): String {
+        val mine = (i % 2 == 0) == (human == Side.WHITE)
+        return "${if (mine) LANGS[lang].you else LANGS[lang].me} ${speakable(san, lang)}"
+    }
+
+    private fun repeatLast() {
+        val moves = sans()
+        if (moves.isEmpty()) return speakAll(listOf(if (lang == 1) "Noch kein Zug" else if (lang == 2) "Chưa có nước đi" else "No moves yet"), 100)
+        speakAll(moves.indices.toList().takeLast(2).map { spoken(it, moves[it]) }, pause)
+    }
+
+    private fun repeatAll() {
+        val moves = sans()
+        if (moves.isEmpty()) return repeatLast()
+        val word = if (lang == 1) "Zug" else if (lang == 2) "Nước" else "Move"
+        speakAll(moves.chunked(2).mapIndexed { i, m -> "$word ${i + 1}. ${m.joinToString(", ") { speakable(it, lang) }}" }, pause)
     }
 
     private fun listenIntent(): Intent {
@@ -128,7 +348,7 @@ class MainActivity : ComponentActivity() {
             }) }
         }
         micOn = !micOn
-        micButton.text = if (micOn) "⏹ Listening… tap to stop" else "🎤 Start speaking"
+        micButton.text = micLabel()
         if (micOn) { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); schedule(0) }
         else { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); h.removeCallbacks(loop); rec?.destroy(); rec = null }
     }
@@ -193,24 +413,36 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun render() {
+        if (screen != PLAY && screen != SOLVE) return
         view.board = board; view.flipped = human == Side.BLACK && !training
         view.pieces = pieces; view.last = history.lastOrNull()
-        val moves = MoveList(startFen).also { l -> history.forEach { l.add(it) } }.toSanArray()
-        val head = if (training) "Tactic ${index + 1}" else "Play, level $skill"
+        val numbered = sans().chunked(2).mapIndexed { i, m -> "${i + 1}. ${m.joinToString(" ")}" }.joinToString("  ")
         val ears = if (heardText.isEmpty()) "" else "\nHeard: $heardText"
-        info.text = if (notation) "$head\n${moves.joinToString(" ")}\n$last$ears" else head + ears
+        val head = if (training) "${if (board.sideToMove == Side.WHITE) "White" else "Black"} to move" else "Level $skill"
+        info.text = if (notation) "$head\n$numbered\n$last$ears" else head + ears
         view.invalidate()
+        if (screen == SOLVE) renderStrip()
     }
 
-    private fun reset(fen: String) { last = ""; heardText = ""; pending = null; view.selected = null; board = Board().apply { loadFromFen(fen) }; startFen = fen; history.clear() }
-
-    private fun newGame() {
-        AlertDialog.Builder(this).setTitle("Your color").setItems(arrayOf("White", "Black")) { _, i ->
-            tts.stop(); training = false; human = if (i == 0) Side.WHITE else Side.BLACK
-            reset(Board().fen); render()
-            if (human == Side.BLACK) engineMove()
-        }.show()
+    private fun renderStrip() {
+        val now = store.all().find { it.fen == current } ?: return
+        val list = store.group(now.group)
+        val done = store.solved()
+        val position = list.indexOfFirst { it.fen == current }
+        val percent = list.count { it.fen in done } * 100 / list.size
+        title2?.text = "${GROUP_ICONS[GROUPS.indexOf(now.group)]} ${now.group}  ·  ${position + 1} of ${list.size}  ·  $percent% done"
+        openGroup = now.group
+        val chips = strip ?: return
+        chips.removeAllViews()
+        list.forEachIndexed { i, t ->
+            val chip = button("${i + 1}") { if (t.fen != current) openTactic(t.fen) }
+            chip.background = pressable(if (t.fen in done) Palette.solved else Palette.card, 12, if (t.fen == current) Palette.gold else 0)
+            chips.addView(chip, LinearLayout.LayoutParams(dp(52), -2).apply { setMargins(dp(3), 0, dp(3), 0) })
+        }
+        (chips.parent as? HorizontalScrollView)?.let { s -> s.post { chips.getChildAt(position)?.let { s.smoothScrollTo(it.left - dp(120), 0) } } }
     }
+
+    private fun reset(fen: String) { last = ""; heardText = ""; pending = null; board = Board().apply { loadFromFen(fen) }; startFen = fen; history.clear() }
 
     private fun play(m: Move): String {
         board.doMove(m); history.add(m)
@@ -219,11 +451,11 @@ class MainActivity : ComponentActivity() {
 
     private fun think(done: (Move) -> Unit) {
         val e = engine ?: return say("Engine not available")
-        val fen = board.fen; val lv = if (training) 20 else skill
+        val fen = board.fen; val lv = if (training) 20 else skill; val mine = session
         busy = true
         io.execute {
             val best = runCatching { e.best(fen, lv) }.getOrNull()
-            runOnUiThread { busy = false; board.legalMoves().find { uci(it) == best }?.let(done) ?: say("Engine error") }
+            runOnUiThread { if (mine != session) return@runOnUiThread; busy = false; board.legalMoves().find { uci(it) == best }?.let(done) ?: say("Engine error") }
         }
     }
 
@@ -235,10 +467,14 @@ class MainActivity : ComponentActivity() {
     private fun engineMove() = think { m -> val san = play(m); say("${LANGS[lang].me} ${speakable(san, lang)}"); over() }
 
     private fun heard(options: List<String>) {
-        if (busy) return
+        if (busy || (screen != PLAY && screen != SOLVE)) return
         val text = options.firstOrNull()?.lowercase() ?: return
-        if (listOf("repeat", "wiederhol", "nhắc lại").any { it in text }) return say(last, true)
+        if (listOf("repeat", "wiederhol", "nhắc lại").any { it in text }) {
+            if (training) { tts.stop(); return sayPosition() }
+            return if (listOf("all", "alle", "tất cả").any { it in text }) repeatAll() else repeatLast()
+        }
         if (listOf("position", "stellung", "thế cờ").any { it in text }) return sayPosition()
+        if (training && listOf("skip", "next").any { it == text }) return nextTactic()
         if (!training && board.sideToMove != human) return
         heardText = text; render()
         val waiting = pending
@@ -261,18 +497,10 @@ class MainActivity : ComponentActivity() {
         render()
     }
 
-    private fun tactics() = prefs.getString("t", samples)!!.lines().filter { it.isNotBlank() }
-
-    private fun solved() = prefs.getStringSet("solved", emptySet())!!
-
     private fun loadTactic() {
-        val all = tactics()
-        if (all.isEmpty()) return say("No tactics. Please add one")
-        index %= all.size
-        current = all[index]
-        val parts = current.split("|")
-        try { reset(parts[0].trim()) } catch (e: Exception) { index++; return say("Invalid tactic, press skip") }
-        solution = parts.getOrNull(1)?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: emptyList()
+        val t = store.all().find { it.fen == current } ?: return showTrain()
+        try { reset(t.fen) } catch (e: Exception) { reset(Board().fen); return say("Invalid tactic, press next") }
+        solution = t.solution.split(Regex("\\s+")).filter { it.isNotEmpty() }
         step = 0
         sayPosition()
     }
@@ -281,8 +509,16 @@ class MainActivity : ComponentActivity() {
         uci(m) == expected.lowercase() || cleanSan(sanOf(board, m)) == cleanSan(expected)
 
     private fun finished() {
-        prefs.edit().putStringSet("solved", solved() + current).apply()
-        index++; loadTactic()
+        store.markSolved(current)
+        val group = store.all().find { it.fen == current }?.group ?: return
+        val list = store.group(group)
+        val done = store.solved()
+        val i = list.indexOfFirst { it.fen == current }
+        val next = (1 until list.size).map { list[(i + it) % list.size] }.firstOrNull { it.fen !in done }
+        if (next == null) {
+            render()
+            say(if (lang == 1) "Gruppe fertig" else if (lang == 2) "Đã xong nhóm này" else "Group completed")
+        } else { current = next.fen; loadTactic() }
     }
 
     private fun correct(m: Move) {
@@ -301,7 +537,7 @@ class MainActivity : ComponentActivity() {
         val e = engine
         if (e == null) return say(LANGS[lang].wrong, true)
         // A move that is not in the stored line is still accepted if Stockfish rates it as good as the best one.
-        val fen = board.fen
+        val fen = board.fen; val id = session
         busy = true
         io.execute {
             val result = runCatching {
@@ -311,6 +547,7 @@ class MainActivity : ComponentActivity() {
                 Pair(good, mine.pv)
             }.getOrNull()
             runOnUiThread {
+                if (id != session) return@runOnUiThread
                 busy = false
                 when {
                     result == null -> say("Engine error")
@@ -324,31 +561,6 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-
-    private fun showTactics() {
-        val all = tactics()
-        val done = solved()
-        val names = all.mapIndexed { i, line ->
-            val parts = line.split("|")
-            val side = if (parts[0].trim().split(" ").getOrNull(1) == "b") "Black" else "White"
-            val label = parts.getOrNull(2)?.trim() ?: ""
-            "${if (line in done) "✓ " else ""}${i + 1}. $side to move" + if (label.isEmpty()) "" else "\n$label"
-        }
-        val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, names) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
-                super.getView(position, convertView, parent).apply {
-                    setBackgroundColor(if (all[position] in done) 0xFFA5D6A7.toInt() else Color.TRANSPARENT)
-                }
-        }
-        AlertDialog.Builder(this).setTitle("Tactics: ${all.count { it in done }} of ${all.size} solved")
-            .setAdapter(adapter) { _, i -> tts.stop(); training = true; index = i; loadTactic() }
-            .setPositiveButton("Close", null)
-            .setNeutralButton("Edit") { _, _ -> editTactics() }
-            .setNegativeButton("Reset green") { _, _ -> prefs.edit().remove("solved").apply() }
-            .show()
-    }
-
-    private fun save(lines: List<String>) = prefs.edit().putString("t", lines.joinToString("\n")).apply()
 
     /** PGN with [FEN] puzzles is taken as it is; complete games are searched for tactics by Stockfish. */
     private fun importFile(text: String) {
@@ -380,26 +592,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun finishImport(found: List<String>) {
-        val old = tactics()
-        val positions = old.map { it.substringBefore("|").trim() }.toMutableSet()
-        val added = found.filter { positions.add(it.substringBefore("|").trim()) }
-        if (added.isNotEmpty()) save(old + added)
-        toast("${added.size} tactics added")
-        if (added.isNotEmpty()) showTactics()
+        val added = store.add(found)
+        toast("$added tactics added")
+        openGroup = null; current = ""
+        showTrain()
     }
 
     private fun level() {
         val levels = intArrayOf(0, 5, 10, 15, 20)
         AlertDialog.Builder(this).setTitle("Engine level")
-            .setItems(levels.map { "$it" }.toTypedArray()) { _, i -> skill = levels[i]; render() }.show()
+            .setSingleChoiceItems(levels.map { "$it" }.toTypedArray(), levels.indexOf(skill)) { d, i ->
+                skill = levels[i]; prefs.edit().putInt("skill", i.let { levels[it] }).apply(); d.dismiss()
+            }.show()
     }
 
     private fun editTactics() {
-        val box = EditText(this).apply { setText(tactics().joinToString("\n")); minLines = 6 }
-        AlertDialog.Builder(this).setTitle("One per line: FEN | solution").setView(box)
-            .setPositiveButton("Save") { _, _ -> prefs.edit().putString("t", box.text.toString()).apply(); index = 0 }
+        val box = EditText(this).apply { setText(store.text()); minLines = 6 }
+        AlertDialog.Builder(this).setTitle("One per line: FEN | solution | name | group").setView(box)
+            .setPositiveButton("Save") { _, _ -> store.saveText(box.text.toString()); showTrain() }
             .setNegativeButton("Cancel", null).show()
     }
 
-    override fun onDestroy() { rec?.destroy(); h.removeCallbacksAndMessages(null); tts.shutdown(); engine?.close(); io.shutdownNow(); super.onDestroy() }
+    override fun onDestroy() { rec?.destroy(); analysis?.release(); h.removeCallbacksAndMessages(null); tts.shutdown(); engine?.close(); io.shutdownNow(); super.onDestroy() }
 }

@@ -13,3 +13,8 @@ Stockfish is GPLv3: if you share the app, you must follow that license.
 ## Version 3
 Upload a PGN: puzzles ([FEN] + short solution) are added directly; complete games are searched by Stockfish.
 Tactics shows the list; solved ones are green. Stockfish also accepts other moves that are just as good.
+
+## Version 4
+Home: Play, Train, Analysis, settings menu. Tactics are grouped (Pawn, Knight, Bishop, Rook, Queen, King);
+"King" means more than 6 pieces besides kings and pawns are still on the board.
+`app/debug.keystore` keeps the signature the same, so later APKs install over this one. Upload it too.

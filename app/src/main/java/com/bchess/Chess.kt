@@ -158,7 +158,7 @@ class Engine(path: String) {
     private val proc = ProcessBuilder(path).redirectErrorStream(true).start()
     private val out = proc.outputStream.bufferedWriter()
     private val inp = proc.inputStream.bufferedReader()
-    private fun send(s: String) { out.write(s + "\n"); out.flush() }
+    @Synchronized private fun send(s: String) { out.write(s + "\n"); out.flush() }
     fun best(fen: String, skill: Int): String {
         send("setoption name MultiPV value 1")
         send("setoption name Skill Level value $skill"); send("position fen $fen"); send("go movetime 1000")
@@ -183,6 +183,30 @@ class Engine(path: String) {
             val score = if (t[sc + 1] == "mate") (if (n > 0) 100000 - n else -100000 - n) else n
             val mp = t.indexOf("multipv")
             found[if (mp < 0) 1 else t[mp + 1].toInt()] = Line(score, t.drop(pv + 1))
+        }
+    }
+    /** Endless analysis: start() then read() on a worker thread, stop() from any thread. */
+    fun start(fen: String) {
+        send("setoption name MultiPV value 3"); send("position fen $fen"); send("go infinite")
+    }
+    fun stop() = send("stop")
+    fun read(update: (Int, List<Line>) -> Unit) {
+        val found = sortedMapOf<Int, Line>()
+        var shown = 0L
+        var depth = 0
+        while (true) {
+            val text = inp.readLine() ?: return
+            if (text.startsWith("bestmove")) { if (found.isNotEmpty()) update(depth, found.values.toList()); return }
+            val t = text.split(" ")
+            val sc = t.indexOf("score"); val pv = t.indexOf("pv")
+            if (sc < 0 || pv < 0 || "lowerbound" in t || "upperbound" in t) continue
+            val n = t[sc + 2].toInt()
+            val score = if (t[sc + 1] == "mate") (if (n > 0) 100000 - n else -100000 - n) else n
+            val mp = t.indexOf("multipv"); val d = t.indexOf("depth")
+            if (d >= 0) depth = t[d + 1].toInt()
+            found[if (mp < 0) 1 else t[mp + 1].toInt()] = Line(score, t.drop(pv + 1))
+            val now = System.currentTimeMillis()
+            if (now - shown > 300) { shown = now; update(depth, found.values.toList()) }
         }
     }
     fun close() = proc.destroy()
@@ -257,6 +281,7 @@ private fun solutionLine(fen: String, pv: List<String>): String {
 class BoardView(ctx: Context) : View(ctx) {
     var board = Board(); var flipped = false; var pieces = true; var last: Move? = null
     var selected: Square? = null
+    var arrow: Pair<Square, Square>? = null
     var onSquare: (Square) -> Unit = {}
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     override fun onMeasure(w: Int, h: Int) { val s = MeasureSpec.getSize(w); setMeasuredDimension(s, s) }
@@ -301,6 +326,23 @@ class BoardView(ctx: Context) : View(ctx) {
                 }
             }
             if (square in targets) { p.color = 0x66146414; c.drawCircle(x + s / 2, y + s / 2, s * .16f, p) }
+        }
+        arrow?.let { (a, b) ->
+            fun cx(q: Square) = (if (flipped) 7 - q.ordinal % 8 else q.ordinal % 8) * s + s / 2
+            fun cy(q: Square) = (if (flipped) q.ordinal / 8 else 7 - q.ordinal / 8) * s + s / 2
+            val x1 = cx(a); val y1 = cy(a); val x2 = cx(b); val y2 = cy(b)
+            val angle = kotlin.math.atan2(y2 - y1, x2 - x1)
+            val head = s * .42f
+            p.style = Paint.Style.STROKE; p.strokeWidth = s * .16f; p.color = 0xB03A7BD5.toInt()
+            c.drawLine(x1, y1, x2 - kotlin.math.cos(angle) * head * .8f, y2 - kotlin.math.sin(angle) * head * .8f, p)
+            p.style = Paint.Style.FILL
+            val tip = Path().apply {
+                moveTo(x2, y2)
+                lineTo(x2 - head * kotlin.math.cos(angle - .55f), y2 - head * kotlin.math.sin(angle - .55f))
+                lineTo(x2 - head * kotlin.math.cos(angle + .55f), y2 - head * kotlin.math.sin(angle + .55f))
+                close()
+            }
+            c.drawPath(tip, p)
         }
     }
 }
