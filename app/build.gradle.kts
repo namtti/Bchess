@@ -1,3 +1,7 @@
+import java.io.File
+import java.net.URL
+import java.security.MessageDigest
+
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
   namespace = "com.bchess"; compileSdk = 34
@@ -26,12 +30,12 @@ val fetchModel by tasks.registering {
     val base = "https://huggingface.co/PBatch23888/chesscam-mobilenetv4/resolve/e9527605d29524e0189413d609fb4646e123c9f6"
     val model = folder.resolve("pieces.tflite")
     val expected = "3cff3a3fb69d2143551b17987d9cfbed1716346e3dc3cbd4973644010e9adf3d"
-    fun sha(f: java.io.File) = java.security.MessageDigest.getInstance("SHA-256").digest(f.readBytes()).joinToString("") { "%02x".format(it) }
+    fun sha(f: File) = MessageDigest.getInstance("SHA-256").digest(f.readBytes()).joinToString("") { "%02x".format(it) }
     folder.mkdirs()
-    fun get(name: String, to: java.io.File) = java.net.URL("$base/$name").openStream().use { i -> to.outputStream().use { i.copyTo(it) } }
+    fun get(name: String, to: File) = URL("$base/$name").openStream().use { i -> to.outputStream().use { i.copyTo(it) } }
     if (!model.exists()) get("chesscam-mobilenetv4-320-v5-cal-fp16.tflite", model)
     if (sha(model) != expected) { model.delete(); error("The downloaded model does not match its checksum") }
     for (name in listOf("LICENSE", "NOTICE")) runCatching { get(name, folder.resolve("MODEL_$name.txt")) }
   }
 }
-tasks.named("preBuild") { dependsOn(fetchModel) }
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(fetchModel) }
