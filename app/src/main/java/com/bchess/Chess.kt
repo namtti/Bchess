@@ -256,11 +256,11 @@ fun scanGame(e: Engine?, game: String, found: MutableList<String>, stop: () -> B
 }
 
 /** Exactly one move wins: it is clearly winning and clearly better than the second choice. */
-private fun isTactic(lines: List<Line>) =
+fun isTactic(lines: List<Line>) =
     lines.size > 1 && lines[0].score >= 200 && lines[0].score - lines[1].score >= 200
 
 /** The first move, then further moves of the engine line only while they are captures or checks. */
-private fun solutionLine(fen: String, pv: List<String>): String {
+fun solutionLine(fen: String, pv: List<String>): String {
     val b = Board().apply { loadFromFen(fen) }
     val out = mutableListOf<String>()
     var reply = ""

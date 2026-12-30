@@ -2,6 +2,7 @@ package com.bchess
 
 import android.app.AlertDialog
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -29,59 +30,81 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 
-private const val HOME = 0
-private const val PLAY = 1
-private const val TRAIN = 2
-private const val SOLVE = 3
-private const val ANALYSE = 4
+const val HOME = 0
+const val PLAY = 1
+const val TRAIN = 2
+const val SOLVE = 3
+const val ANALYSE = 4
+const val TEST = 5
+const val EDITOR = 6
+const val GAME = 7
 
 class MainActivity : ComponentActivity() {
-    private lateinit var tts: TextToSpeech
-    private lateinit var view: BoardView
-    private lateinit var info: TextView
-    private val io = Executors.newSingleThreadExecutor()
-    private var engine: Engine? = null
-    private var board = Board()
-    private var startFen = board.fen
-    private val history = mutableListOf<Move>()
-    private var training = false
-    private var pieces = true
-    private var notation = true
-    private var lang = 0
-    private var pause = 1000L
-    private var micOn = false
-    private lateinit var micButton: Button
-    private var rec: SpeechRecognizer? = null
-    private val h = Handler(Looper.getMainLooper())
-    private val loop = Runnable {
+    lateinit var tts: TextToSpeech
+    lateinit var view: BoardView
+    lateinit var info: TextView
+    val io = Executors.newSingleThreadExecutor()
+    var engine: Engine? = null
+    var board = Board()
+    var startFen = board.fen
+    val history = mutableListOf<Move>()
+    var training = false
+    var pieces = true
+    var notation = true
+    var lang = 0
+    var pause = 1000L
+    var micOn = false
+    lateinit var micButton: Button
+    var rec: SpeechRecognizer? = null
+    val h = Handler(Looper.getMainLooper())
+    val loop = Runnable {
         if (!micOn) return@Runnable
         if (tts.isSpeaking || busy) schedule() else rec?.startListening(listenIntent())
     }
-    private var busy = false
-    private var human = Side.WHITE
-    private var skill = 5
-    private var index = 0
-    private var solution = listOf<String>()
-    private var step = 0
-    private var last = ""
-    private var heardText = ""
-    private var current = ""
-    private var pending: Move? = null
-    @Volatile private var stopImport = false
-    private val prefs by lazy { getSharedPreferences("bchess", MODE_PRIVATE) }
-    private val store by lazy { TacticStore(prefs) }
-    private var screen = HOME
-    private var session = 0
-    private var analysis: Analysis? = null
-    private var title2: TextView? = null
-    private var strip: LinearLayout? = null
-    private var openGroup: String? = null
-    private var removedGroup = ""
+    var busy = false
+    var human = Side.WHITE
+    var skill = 5
+    var index = 0
+    var solution = listOf<String>()
+    var step = 0
+    var last = ""
+    var heardText = ""
+    var current = ""
+    var pending: Move? = null
+    @Volatile var stopImport = false
+    val prefs by lazy { getSharedPreferences("bchess", MODE_PRIVATE) }
+    val store by lazy { TacticStore(prefs) }
+    var screen = HOME
+    var session = 0
+    var analysis: Analysis? = null
+    var title2: TextView? = null
+    var strip: LinearLayout? = null
+    var openGroup: String? = null
+    var removedGroup = ""
+    val games by lazy { GameStore(prefs) }
+    var trainTab = 0
+    var gameIndex = 0
+    var gameAt = 0
+    var testList = listOf<String>()
+    var testAt = 0
+    var testReread: () -> Unit = {}
+    var testDialog: AlertDialog? = null
+    var shot: Uri? = null
+    var recognizer: Recognizer? = null
 
-    private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) toggleMic() }
-    private val picker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    val camera = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok -> if (ok) photoReady(shot ?: prefs.getString("shot", null)?.let { Uri.parse(it) }) }
+    val pickImage = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> photoReady(uri) }
+
+    fun photoReady(uri: Uri?) {
+        if (uri == null) return
+        val photo = runCatching { loadPhoto(this, uri) }.getOrNull() ?: return toast("Cannot read the photo")
+        if (prefs.getString("photoFor", "board") == "board") showEditor(photo) else showNotation(photo)
+    }
+
+    val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) toggleMic() }
+    val picker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) runCatching { contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() } }
-            .onSuccess { importFile(it) }.onFailure { toast("Cannot read file") }
+            .onSuccess { if (trainTab == 1) importGames(it) else importFile(it) }.onFailure { toast("Cannot read file") }
     }
 
     override fun onCreate(s: Bundle?) {
@@ -94,28 +117,20 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Leaving a game or a tactic: stop talking, listening and pending engine answers. */
-    private fun leave() {
+    fun leave() {
         session++; busy = false; pending = null
         if (micOn) toggleMic()
+        testDialog?.dismiss(); testDialog = null
         tts.stop()
     }
 
-    private fun showHome() {
+    fun showHome() {
         leave(); screen = HOME
         val root = column()
-        val menu = button("⋮", Palette.bg, 24f) {}
-        menu.setOnClickListener {
-            PopupMenu(this, menu).apply {
-                listOf("Level", "Language", "Pause").forEach { this.menu.add(it) }
-                setOnMenuItemClickListener {
-                    when (it.title.toString()) { "Level" -> level(); "Language" -> language(); else -> pauses() }
-                    true
-                }
-            }.show()
-        }
+        val menu = menuButton()
         root.addView(LinearLayout(this).apply { gravity = Gravity.END; addView(menu, LinearLayout.LayoutParams(dp(56), -2)) })
-        root.addView(ImageView(this).apply { setImageResource(R.drawable.ic_launcher_foreground); background = shape(0xFF5E81AC.toInt(), 36) },
-            LinearLayout.LayoutParams(dp(180), dp(180)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(16) })
+        root.addView(ImageView(this).apply { setImageResource(R.drawable.logo) },
+            LinearLayout.LayoutParams(dp(220), dp(220)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(16) })
         root.addView(label("Bchess", 36f).apply { gravity = Gravity.CENTER })
         root.addView(label("Blindfold chess", 15f, Palette.dim).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(32)) })
         root.addView(row(button("▶  Play", Palette.green, 20f) { chooseGame() }))
@@ -124,7 +139,7 @@ class MainActivity : ComponentActivity() {
         setContentView(page(root))
     }
 
-    private fun chooseGame() {
+    fun chooseGame() {
         val box = column().apply { setPadding(dp(24), dp(8), dp(24), 0) }
         fun choices(names: List<String>, selected: Int) = RadioGroup(this).apply {
             names.forEachIndexed { i, n -> addView(RadioButton(context).apply { text = n; id = 100 + i; isChecked = i == selected }) }
@@ -144,18 +159,18 @@ class MainActivity : ComponentActivity() {
             }.setNegativeButton("Cancel", null).show()
     }
 
-    private fun newBoard() {
+    fun newBoard() {
         view = BoardView(this); view.onSquare = { tap(it) }
         info = label("")
         micButton = button(micLabel(), Palette.green, 17f) { toggleMic() }
     }
 
-    private fun micLabel() = if (micOn) "⏹  Listening… tap to stop" else "🎤  Speaking"
+    fun micLabel() = if (micOn) "⏹  Listening… tap to stop" else "🎤  Speaking"
 
-    private fun showPlay() {
+    fun showPlay() {
         screen = PLAY; newBoard()
         val root = column()
-        root.addView(header("Play", { showHome() }, button("🔍 Analyze", Palette.blue) { analyse(startFen, history.toList(), human == Side.BLACK) }))
+        root.addView(header("Play", { showHome() }, tools(button("🔍 Analyze", Palette.blue) { analyse(startFen, history.toList(), human == Side.BLACK) })))
         root.addView(view); root.addView(info)
         root.addView(row(micButton))
         root.addView(row(button("↻ Repeat last") { repeatLast() }, button("≡ Repeat all") { repeatAll() }))
@@ -165,14 +180,14 @@ class MainActivity : ComponentActivity() {
         render()
     }
 
-    private fun showSolve() {
+    fun showSolve() {
         screen = SOLVE; newBoard()
         val root = column()
         val name = label("", 18f, Palette.gold)
         title2 = name
         val chips = LinearLayout(this)
         strip = chips
-        root.addView(header("Training", { showTrain() }, button("🔍 Analyze", Palette.blue) { analyse(startFen, history.toList(), false) }))
+        root.addView(header("Training", { showTrain() }, tools(button("🔍 Analyze", Palette.blue) { analyse(startFen, history.toList(), false) })))
         root.addView(name)
         root.addView(HorizontalScrollView(this).apply { addView(chips) })
         root.addView(view); root.addView(info)
@@ -183,18 +198,23 @@ class MainActivity : ComponentActivity() {
         setContentView(page(root))
     }
 
-    private fun openTactic(fen: String) {
+    fun openTactic(fen: String) {
+        trainTab = 0
         leave(); training = true; current = fen
         showSolve(); loadTactic()
     }
 
-    private fun showTrain() {
+    fun showTrain() {
         leave(); screen = TRAIN
         val all = store.all()
         val done = store.solved()
         if (openGroup == null) openGroup = all.find { it.fen == current }?.group
         val root = column()
-        root.addView(header("Training", { showHome() }, button("⬆ Upload", Palette.green) { if (!busy) picker.launch("*/*") }))
+        root.addView(header("Training", { showHome() }, tools(button("⬆ Upload", Palette.green) { if (!busy) picker.launch("*/*") })))
+        root.addView(row(button("Tactics", if (trainTab == 0) Palette.blue else Palette.card) { trainTab = 0; showTrain() },
+            button("Chess games", if (trainTab == 1) Palette.blue else Palette.card) { trainTab = 1; showTrain() }))
+        if (trainTab == 1) { gameList(root); setContentView(page(root)); return }
+        root.addView(row(button("📷 Photo of position", Palette.green) { askPhoto("board") }, button("🧠 Test position", Palette.green) { chooseTest() }))
         root.addView(label("${all.count { it.fen in done }} of ${all.size} solved", 14f, Palette.dim))
         var target: View? = null
         GROUPS.forEachIndexed { g, name ->
@@ -234,13 +254,13 @@ class MainActivity : ComponentActivity() {
         target?.let { v -> scroll.post { v.requestRectangleOnScreen(Rect(0, 0, v.width, v.height), true) } }
     }
 
-    private fun tacticMenu(fen: String) {
+    fun tacticMenu(fen: String) {
         AlertDialog.Builder(this).setItems(arrayOf("Move to group", "Delete")) { _, i ->
             if (i == 0) chooseGroup(fen) { showTrain() } else confirmDelete(fen) { showTrain() }
         }.show()
     }
 
-    private fun chooseGroup(fen: String, after: () -> Unit) {
+    fun chooseGroup(fen: String, after: () -> Unit) {
         AlertDialog.Builder(this).setTitle("Move to group").setItems((GROUPS + "Automatic").toTypedArray()) { _, i ->
             store.move(fen, GROUPS.getOrElse(i) { "" })
             openGroup = store.all().find { it.fen == fen }?.group ?: openGroup
@@ -248,31 +268,31 @@ class MainActivity : ComponentActivity() {
         }.show()
     }
 
-    private fun confirmDelete(fen: String, after: () -> Unit) {
+    fun confirmDelete(fen: String, after: () -> Unit) {
         AlertDialog.Builder(this).setTitle("Delete this tactic?")
             .setPositiveButton("Delete") { _, _ -> removedGroup = store.all().find { it.fen == fen }?.group ?: ""; store.delete(fen); after() }
             .setNegativeButton("Cancel", null).show()
     }
 
-    private fun nextAfterDelete() {
+    fun nextAfterDelete() {
         val next = store.group(removedGroup).firstOrNull()
         if (next == null) showTrain() else openTactic(next.fen)
     }
 
-    private fun nextTactic() {
+    fun nextTactic() {
         if (busy) return
         val list = store.group(store.all().find { it.fen == current }?.group ?: return)
         val i = list.indexOfFirst { it.fen == current }
         openTactic(list[(i + 1) % list.size].fen)
     }
 
-    private fun analyse(fen: String, played: List<Move>, flip: Boolean) {
+    fun analyse(fen: String, played: List<Move>, flip: Boolean) {
         val from = screen
         if (micOn) toggleMic()
         tts.stop(); screen = ANALYSE
         analysis = Analysis(this, fen, played, flip) {
             analysis = null
-            when (from) { PLAY -> showPlay(); SOLVE -> { showSolve(); render() }; else -> showHome() }
+            when (from) { PLAY -> showPlay(); SOLVE -> { showSolve(); render() }; GAME -> showGame(); else -> showHome() }
         }.also { it.show() }
     }
 
@@ -280,15 +300,15 @@ class MainActivity : ComponentActivity() {
     override fun onBackPressed() {
         when (screen) {
             ANALYSE -> analysis?.close()
-            SOLVE -> showTrain()
+            SOLVE, TEST, EDITOR, GAME -> showTrain()
             PLAY, TRAIN -> showHome()
             else -> finish()
         }
     }
 
-    private fun stopVoice() { tts.stop(); schedule(800) }
+    fun stopVoice() { tts.stop(); schedule(800) }
 
-    private fun speakAll(chunks: List<String>, gap: Long) {
+    fun speakAll(chunks: List<String>, gap: Long) {
         rec?.cancel(); tts.stop()
         for (x in chunks) {
             tts.speak(x, TextToSpeech.QUEUE_ADD, null, "p")
@@ -297,27 +317,27 @@ class MainActivity : ComponentActivity() {
         schedule(800)
     }
 
-    private fun sans() = MoveList(startFen).also { l -> history.forEach { l.add(it) } }.toSanArray().toList()
+    fun sans() = MoveList(startFen).also { l -> history.forEach { l.add(it) } }.toSanArray().toList()
 
-    private fun spoken(i: Int, san: String): String {
+    fun spoken(i: Int, san: String): String {
         val mine = (i % 2 == 0) == (human == Side.WHITE)
         return "${if (mine) LANGS[lang].you else LANGS[lang].me} ${speakable(san, lang)}"
     }
 
-    private fun repeatLast() {
+    fun repeatLast() {
         val moves = sans()
         if (moves.isEmpty()) return speakAll(listOf(if (lang == 1) "Noch kein Zug" else if (lang == 2) "Chưa có nước đi" else "No moves yet"), 100)
         speakAll(moves.indices.toList().takeLast(2).map { spoken(it, moves[it]) }, pause)
     }
 
-    private fun repeatAll() {
+    fun repeatAll() {
         val moves = sans()
         if (moves.isEmpty()) return repeatLast()
         val word = if (lang == 1) "Zug" else if (lang == 2) "Nước" else "Move"
         speakAll(moves.chunked(2).mapIndexed { i, m -> "$word ${i + 1}. ${m.joinToString(", ") { speakable(it, lang) }}" }, pause)
     }
 
-    private fun listenIntent(): Intent {
+    fun listenIntent(): Intent {
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, LANGS[lang].locale)
@@ -327,11 +347,11 @@ class MainActivity : ComponentActivity() {
         return i
     }
 
-    private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+    fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
 
-    private fun schedule(ms: Long = 400) { h.removeCallbacks(loop); if (micOn) h.postDelayed(loop, ms) }
+    fun schedule(ms: Long = 400) { h.removeCallbacks(loop); if (micOn) h.postDelayed(loop, ms) }
 
-    private fun toggleMic() {
+    fun toggleMic() {
         if (!micOn) {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != 0) return permission.launch(Manifest.permission.RECORD_AUDIO)
             if (!SpeechRecognizer.isRecognitionAvailable(this)) return toast("Speech recognition not available")
@@ -355,13 +375,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() { if (micOn) toggleMic(); super.onStop() }
 
-    private fun say(t: String, flush: Boolean = false) {
+    fun say(t: String, flush: Boolean = false) {
         last = t; rec?.cancel()
         tts.speak(t, if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "b")
         schedule(800); render()
     }
 
-    private fun sayPosition() {
+    fun sayPosition() {
         val parts = position(board, lang)
         rec?.cancel()
         for (x in parts) {
@@ -371,27 +391,27 @@ class MainActivity : ComponentActivity() {
         last = parts.joinToString(", "); schedule(800); render()
     }
 
-    private fun visibility() {
+    fun visibility(changed: () -> Unit = { render() }) {
         val on = booleanArrayOf(pieces, notation)
         AlertDialog.Builder(this).setTitle("Show").setMultiChoiceItems(arrayOf("Pieces", "Notation and text"), on) { _, i, v ->
-            if (i == 0) pieces = v else notation = v; render()
+            if (i == 0) pieces = v else notation = v; changed()
         }.setPositiveButton("OK", null).show()
     }
 
-    private fun language() {
+    fun language() {
         AlertDialog.Builder(this).setTitle("Spoken language").setItems(arrayOf("English", "Deutsch", "Tiếng Việt")) { _, i ->
             lang = i; prefs.edit().putInt("lang", i).apply()
             if (tts.setLanguage(Locale.forLanguageTag(LANGS[i].locale)) < 0) toast("Please install this voice in the phone's text-to-speech settings")
         }.show()
     }
 
-    private fun pauses() {
+    fun pauses() {
         val v = longArrayOf(500, 1000, 1500, 2000, 3000)
         AlertDialog.Builder(this).setTitle("Pause after each piece")
             .setItems(v.map { "${it / 1000.0} s" }.toTypedArray()) { _, i -> pause = v[i]; prefs.edit().putLong("pause", pause).apply() }.show()
     }
 
-    private fun tap(sq: Square) {
+    fun tap(sq: Square) {
         if (busy || (!training && (board.sideToMove != human || board.isMated || board.isDraw))) return
         val moves = board.legalMoves().filter { it.from == view.selected && it.to == sq }
         if (moves.isEmpty()) {
@@ -405,14 +425,14 @@ class MainActivity : ComponentActivity() {
             .setItems(moves.map { NAMES[letter(it.promotion)]!! }.toTypedArray()) { _, i -> move(moves[i]) }.show()
     }
 
-    private fun move(m: Move) {
+    fun move(m: Move) {
         if (training) return answer(m)
         val san = play(m)
         say("${LANGS[lang].you} ${speakable(san, lang)}", true)
         if (!over()) engineMove()
     }
 
-    private fun render() {
+    fun render() {
         if (screen != PLAY && screen != SOLVE) return
         view.board = board; view.flipped = human == Side.BLACK && !training
         view.pieces = pieces; view.last = history.lastOrNull()
@@ -424,7 +444,7 @@ class MainActivity : ComponentActivity() {
         if (screen == SOLVE) renderStrip()
     }
 
-    private fun renderStrip() {
+    fun renderStrip() {
         val now = store.all().find { it.fen == current } ?: return
         val list = store.group(now.group)
         val done = store.solved()
@@ -442,14 +462,14 @@ class MainActivity : ComponentActivity() {
         (chips.parent as? HorizontalScrollView)?.let { s -> s.post { chips.getChildAt(position)?.let { s.smoothScrollTo(it.left - dp(120), 0) } } }
     }
 
-    private fun reset(fen: String) { last = ""; heardText = ""; pending = null; board = Board().apply { loadFromFen(fen) }; startFen = fen; history.clear() }
+    fun reset(fen: String) { last = ""; heardText = ""; pending = null; board = Board().apply { loadFromFen(fen) }; startFen = fen; history.clear() }
 
-    private fun play(m: Move): String {
+    fun play(m: Move): String {
         board.doMove(m); history.add(m)
         return MoveList(startFen).also { l -> history.forEach { l.add(it) } }.toSanArray().last()
     }
 
-    private fun think(done: (Move) -> Unit) {
+    fun think(done: (Move) -> Unit) {
         val e = engine ?: return say("Engine not available")
         val fen = board.fen; val lv = if (training) 20 else skill; val mine = session
         busy = true
@@ -459,16 +479,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun over(): Boolean {
+    fun over(): Boolean {
         if (board.isMated) say(LANGS[lang].mate) else if (board.isDraw) say(LANGS[lang].draw) else return false
         return true
     }
 
-    private fun engineMove() = think { m -> val san = play(m); say("${LANGS[lang].me} ${speakable(san, lang)}"); over() }
+    fun engineMove() = think { m -> val san = play(m); say("${LANGS[lang].me} ${speakable(san, lang)}"); over() }
 
-    private fun heard(options: List<String>) {
-        if (busy || (screen != PLAY && screen != SOLVE)) return
+    fun heard(options: List<String>) {
         val text = options.firstOrNull()?.lowercase() ?: return
+        if (screen == TEST) return testHeard(text)
+        if (busy || (screen != PLAY && screen != SOLVE)) return
         if (listOf("repeat", "wiederhol", "nhắc lại").any { it in text }) {
             if (training) { tts.stop(); return sayPosition() }
             return if (listOf("all", "alle", "tất cả").any { it in text }) repeatAll() else repeatLast()
@@ -491,13 +512,13 @@ class MainActivity : ComponentActivity() {
         say("$ask ${speakable(sanOf(board, guess), lang)}?", true)
     }
 
-    private fun undo() {
+    fun undo() {
         if (busy || training || history.size < 2) return
         repeat(2) { board.undoMove(); history.removeAt(history.lastIndex) }
         render()
     }
 
-    private fun loadTactic() {
+    fun loadTactic() {
         val t = store.all().find { it.fen == current } ?: return showTrain()
         try { reset(t.fen) } catch (e: Exception) { reset(Board().fen); return say("Invalid tactic, press next") }
         solution = t.solution.split(Regex("\\s+")).filter { it.isNotEmpty() }
@@ -505,10 +526,10 @@ class MainActivity : ComponentActivity() {
         sayPosition()
     }
 
-    private fun matches(m: Move, expected: String) =
+    fun matches(m: Move, expected: String) =
         uci(m) == expected.lowercase() || cleanSan(sanOf(board, m)) == cleanSan(expected)
 
-    private fun finished() {
+    fun finished() {
         store.markSolved(current)
         val group = store.all().find { it.fen == current }?.group ?: return
         val list = store.group(group)
@@ -521,7 +542,7 @@ class MainActivity : ComponentActivity() {
         } else { current = next.fen; loadTactic() }
     }
 
-    private fun correct(m: Move) {
+    fun correct(m: Move) {
         val mine = play(m); step++
         say("${LANGS[lang].you} ${speakable(mine, lang)}", true)
         if (step >= solution.size || board.isMated || board.isDraw) { say(LANGS[lang].right); return finished() }
@@ -532,7 +553,7 @@ class MainActivity : ComponentActivity() {
         if (step >= solution.size) finished()
     }
 
-    private fun answer(m: Move) {
+    fun answer(m: Move) {
         if (step < solution.size && matches(m, solution[step])) return correct(m)
         val e = engine
         if (e == null) return say(LANGS[lang].wrong, true)
@@ -562,8 +583,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    fun importGames(text: String) {
+        val found = text.replace("\r", "").split(Regex("(?m)^(?=\\[Event )")).filter { it.isNotBlank() && "[FEN " !in it }.mapNotNull { g ->
+            val parsed = parseNotation(g)
+            fun tag(n: String) = Regex("\\[$n \"([^\"]*)\"]").find(g)?.groupValues?.get(1)?.takeIf { it != "?" }
+            val name = listOfNotNull(tag("White"), tag("Black")).joinToString(" - ").ifEmpty { "Imported game" }
+            if (parsed.sans.isEmpty()) null else ChessGame(name, parsed.sans.joinToString(" "))
+        }
+        games.save(games.all() + found)
+        toast("${found.size} games added")
+        showTrain()
+    }
+
     /** PGN with [FEN] puzzles is taken as it is; complete games are searched for tactics by Stockfish. */
-    private fun importFile(text: String) {
+    fun importFile(text: String) {
         val pgn = text.replace("\uFEFF", "").replace("\r", "")
         if (!Regex("(?m)^\\[|^\\s*1\\.").containsMatchIn(pgn)) {
             return finishImport(pgn.lines().map { it.trim() }.filter { it.count { c -> c == '/' } >= 7 })
@@ -591,27 +624,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun finishImport(found: List<String>) {
+    fun finishImport(found: List<String>) {
         val added = store.add(found)
         toast("$added tactics added")
-        openGroup = null; current = ""
+        openGroup = null; current = ""; trainTab = 0
         showTrain()
     }
 
-    private fun level() {
+    fun level() {
         val levels = intArrayOf(0, 5, 10, 15, 20)
         AlertDialog.Builder(this).setTitle("Engine level")
             .setSingleChoiceItems(levels.map { "$it" }.toTypedArray(), levels.indexOf(skill)) { d, i ->
-                skill = levels[i]; prefs.edit().putInt("skill", i.let { levels[it] }).apply(); d.dismiss()
+                skill = levels[i]; prefs.edit().putInt("skill", levels[i]).apply(); render(); d.dismiss()
             }.show()
     }
 
-    private fun editTactics() {
+    fun editTactics() {
         val box = EditText(this).apply { setText(store.text()); minLines = 6 }
         AlertDialog.Builder(this).setTitle("One per line: FEN | solution | name | group").setView(box)
             .setPositiveButton("Save") { _, _ -> store.saveText(box.text.toString()); showTrain() }
             .setNegativeButton("Cancel", null).show()
     }
 
-    override fun onDestroy() { rec?.destroy(); analysis?.release(); h.removeCallbacksAndMessages(null); tts.shutdown(); engine?.close(); io.shutdownNow(); super.onDestroy() }
+    override fun onDestroy() { rec?.destroy(); analysis?.release(); recognizer?.close(); h.removeCallbacksAndMessages(null); tts.shutdown(); engine?.close(); io.shutdownNow(); super.onDestroy() }
 }

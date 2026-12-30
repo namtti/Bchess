@@ -18,3 +18,13 @@ Tactics shows the list; solved ones are green. Stockfish also accepts other move
 Home: Play, Train, Analysis, settings menu. Tactics are grouped (Pawn, Knight, Bishop, Rook, Queen, King);
 "King" means more than 6 pieces besides kings and pawns are still on the board.
 `app/debug.keystore` keeps the signature the same, so later APKs install over this one. Upload it too.
+
+## Version 5
+New icon, settings menu on every screen, Test position, photo of a position (Train > Tactics) and
+photo of game notation (Train > Chess games). Notation is read on the phone (ML Kit); with an optional
+Anthropic API key (menu > AI photo key) Claude reads both kinds of photo.
+
+## Version 6
+Board photos are recognised on the phone (no API). The model is chesscam-mobilenetv4 by PBatch23888 (MIT on its model card);
+its training data includes non-commercial sets, so ask its author before selling an app with it.
+The build downloads it automatically.
